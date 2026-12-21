@@ -21,33 +21,42 @@ Main sleeve -- capitulation dip rotation, on the five higher-beta names
 (FARTCOIN, POPCAT, RAY, SOL, WIF; JITOSOL duplicates SOL exposure and WETH
 barely moves hourly, so neither earns a dip slot, though both stay eligible
 for the trade-count probe). A name is bought at full capped size when it has
-washed out on any of three causal clocks -- down 3% in 8h, down 4% in 24h
-(3% in 12h early, before 24 bars exist), or down 3.5% more than the basket
-median over 24h -- unless its latest bar is still falling faster than 1%,
-in which case the bot waits one bar instead of catching the knife mid-drop.
-Deepest washouts are bought first, up to six positions, and a sold name
-cools down for two bars before it can be bought again, so capital recycles
-through repeated washout/bounce cycles instead of sitting in one slow
-position. Size scales with the tape: when the basket median is down more
-than 5% over 24h, dip buys go in at half size, and a basket-wide crash
-guard (median below -8%) pauses new dip buys entirely -- in a systemic leg
-down, bounces stop paying for full-size risk.
+washed out on any of four causal clocks -- down 3% in 8h, down 4% in 24h
+(3% in 12h early, before 24 bars exist), down 3.5% more than the basket
+median over 24h, or down 3% more than the basket median over 8h (an
+idiosyncratic break that has not yet had a day to show up in the slower
+clocks) -- unless its latest bar is still falling faster than 1%, in which
+case the bot waits one bar instead of catching the knife mid-drop. Deepest
+washouts are bought first, up to six positions, and a sold name cools down
+for two bars before it can be bought again, so capital recycles through
+repeated washout/bounce cycles instead of sitting in one slow position.
+Size stays at the full cap through ordinary washouts -- halving size merely
+because the basket median is down 5% under-deploys exactly when capitulation
+bounces pay most -- and only halves in a deeper systemic slide (median below
+-6.5% over 24h), while a basket-wide crash guard (median below -8%) pauses
+new dip buys entirely: in a systemic leg down, bounces stop paying for
+full-size risk.
 
 Exits are mechanical and fast, because in a 72-bar window a position held
-for days is capital that cannot rotate: take profit at +3.25%, stop at -5%
-(a washout that keeps falling another 5% was not a washout, it was a trend;
-the old -11% stop held losers through most of the window), a trailing exit
-arms after +4.5% and gives back 2.5%, and a 24-bar time stop closes
-positions that go nowhere.
+for days is capital that cannot rotate: take profit at +3.25%, stop at -6%
+(a capitulation entry needs room for one more hourly leg down before the
+bounce; tighter stops sell the washout's own noise, and the old -11% stop
+held losers through most of the window), a breakeven exit once a position
+that was up 2% fades back to flat, a trailing exit arms after +4.5% and
+gives back 2.5%, and an 18-bar time stop closes positions that go nowhere
+so the capital can take the next washout instead.
 
-Upside insurance -- a deliberately strict trend seat. Hourly momentum in
-this universe usually mean-reverts, so the seat only opens in a genuine
-broad melt-up: at least six of seven assets up over 24h, the basket median
-up at least 2% over 24h, and the asset itself up 4% over 24h and 2% over
-6h. Then full-size momentum seats (at most four) keep the bot from sitting
-in cash while buy-and-hold runs away, which matters because no prize is
-paid at or below buy-and-hold. Trend seats let winners run to +8% with a
--6% stop, unlike the dip sleeve's quick +3.25% harvest.
+Upside insurance -- a deliberately strict trend seat plus a momentum seat.
+Hourly momentum in this universe usually mean-reverts, so the trend seat
+only opens in a genuine broad melt-up: at least six of seven assets up over
+24h, the basket median up at least 2% over 24h, and the asset itself up 4%
+over 24h and 2% over 6h. The momentum seat is the earlier, smaller version
+of the same insurance: when the basket median is up over 24h, the two
+strongest names (up at least 3% over 6h and positive over 24h) get
+full-size seats. Both keep the bot from sitting in cash while buy-and-hold
+runs away, which matters because no prize is paid at or below
+buy-and-hold. Trend and momentum seats let winners run to +8% with a -6%
+stop, unlike the dip sleeve's quick +3.25% harvest.
 
 If the 8-trade guardrail is at risk late in the window, small probe buys in
 the least-weak asset top the count up. Everything is deterministic: no
@@ -72,9 +81,11 @@ TAKE_PROFIT = 0.0325
 TREND_TAKE_PROFIT = 0.08
 TRAIL_ARM = 0.045
 TRAIL_GIVEBACK = 0.025
-STOP_LOSS = -0.05
+STOP_LOSS = -0.06
 TREND_STOP_LOSS = -0.06
-TIME_STOP_BARS = 24
+TIME_STOP_BARS = 18
+HALF_SIZE_MEDIAN_24H = -0.065  # systemic slide that halves dip size
+RESIDUAL_8H = -0.03      # 8h underperformance vs basket median that counts
 COOLDOWN_BARS = 2
 PROBE_W = 0.07
 BUY_SLIPPAGE_BPS = 120
@@ -170,6 +181,8 @@ class Bot:
                 reason = STOP_SLIPPAGE_BPS
             elif pnl >= (TREND_TAKE_PROFIT if is_trend else TAKE_PROFIT):
                 reason = SELL_SLIPPAGE_BPS
+            elif info["peak_pnl"] >= 0.02 and pnl <= 0.002:
+                reason = SELL_SLIPPAGE_BPS  # was up 2%, faded to flat: recycle
             elif info["peak_pnl"] >= TRAIL_ARM and pnl <= info["peak_pnl"] - TRAIL_GIVEBACK:
                 reason = SELL_SLIPPAGE_BPS
             elif age >= TIME_STOP_BARS and pnl < 0.01:
@@ -212,6 +225,8 @@ class Bot:
 
         r24 = {s: self.ret(s, 24) for s in self.symbols}
         basket_median = median([v for v in r24.values() if v is not None])
+        r8_all = {s: self.ret(s, 8) for s in self.symbols}
+        median_8h = median([v for v in r8_all.values() if v is not None])
         breadth = sum(1 for s in self.symbols
                       if (r24[s] if r24[s] is not None else self.ret(s, 12) or 0) > 0)
 
@@ -233,6 +248,10 @@ class Bot:
                         and r24[symbol] - basket_median <= DIP_RESIDUAL
                         and r24[symbol] <= -0.02):
                     depth = max(depth or 0.0, -(r24[symbol] - basket_median))
+                if (r8_all[symbol] is not None and median_8h is not None
+                        and r8_all[symbol] - median_8h <= RESIDUAL_8H
+                        and r8_all[symbol] <= -0.015):
+                    depth = max(depth or 0.0, -(r8_all[symbol] - median_8h))
                 if depth is None:
                     continue
                 c = self.closes[symbol]
@@ -240,7 +259,7 @@ class Bot:
                     continue  # still free-falling: wait a bar
                 dips.append((depth, symbol))
             for _, symbol in sorted(dips, reverse=True):
-                weight = DIP_W * 0.5 if basket_median is not None and basket_median < -0.05 else DIP_W
+                weight = DIP_W * 0.5 if basket_median is not None and basket_median < HALF_SIZE_MEDIAN_24H else DIP_W
                 try_buy(symbol, weight, "dip")
 
         # Strict trend seats, strongest 6h momentum first, at most four.
@@ -262,6 +281,19 @@ class Bot:
                     break
                 if try_buy(symbol, TREND_W, "trend"):
                     trend_held += 1
+
+        # Momentum seats: in an up basket, ride the two strongest names so a
+        # melt-up final does not leave the bot in cash below buy-and-hold.
+        if basket_median is not None and basket_median > 0:
+            moms = []
+            for symbol in self.symbols:
+                if symbol in NO_SLOT:
+                    continue
+                r6 = self.ret(symbol, 6)
+                if r6 is not None and r6 >= 0.03 and (r24[symbol] or 0) > 0:
+                    moms.append((r6, symbol))
+            for _, symbol in sorted(moms, reverse=True)[:2]:
+                try_buy(symbol, TREND_W, "trend")
 
         # Guardrail insurance: at least 8 trades must happen. Late in a 72-bar
         # final window (and harmlessly late in longer dev windows), probe the

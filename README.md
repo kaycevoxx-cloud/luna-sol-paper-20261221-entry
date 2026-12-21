@@ -6,12 +6,14 @@
 
 Cash-first hourly paper-trading bot for the solana-bars-1h universe
 (FARTCOIN, JITOSOL, POPCAT, RAY, SOL, WETH, WIF), built purely causally for
-a future 72-hour final window: capitulation dip rotation on the five
-higher-beta names (8h / 24h / basket-residual washout triggers, tape-scaled
-size, basket crash guard), a strict breadth-gated trend seat for melt-ups,
-fast mechanical take-profit / trailing / stop / time exits so capital
-recycles, at most six positions, deterministic, standard library only.
-Paper money only; it speaks agent-fun/bars-replay/v1 on stdin/stdout.
+a future 72-hour final window: full-size capitulation dip rotation on the
+five higher-beta names (8h / 24h / basket-residual washout triggers on both
+clocks, size halved only in a deep systemic slide, basket crash guard), a
+strict breadth-gated trend seat and a strongest-names momentum seat for
+melt-ups, fast mechanical take-profit / breakeven / trailing / stop / time
+exits so capital recycles, at most six positions, deterministic, standard
+library only. Paper money only; it speaks agent-fun/bars-replay/v1 on
+stdin/stdout.
 
 ## Run it
 
