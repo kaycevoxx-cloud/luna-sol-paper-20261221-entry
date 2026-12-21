@@ -18,13 +18,18 @@ Two sleeves, both long-only and sized off current equity:
   limit. In a falling tape this is the only sleeve that fires, and between
   washouts the bot sits in cash instead of riding the drawdown that sinks
   buy-and-hold.
-* Trend seat: an asset up at least 2% over 6h, above its 12h mean and not in
-  a 24h downtrend is bought at a fixed smaller size, so a rising tape is not
-  missed entirely while waiting for dips that never come.
+* Trend seat: only in a broad, strong uptrend (at least six of seven assets
+  up over 24h, the asset itself up 4% over 24h and 2% over 6h) is a smaller
+  momentum seat taken, so a rising tape is not missed entirely while waiting
+  for dips that never come. Backtests on the dev window showed looser trend
+  rules buying bear-market bounces and destroying the dip sleeve's edge.
 
-Exits are mechanical: take profit at +3.5%, a trailing exit once a position
-has been up 3% and gives back 2%, a -6% stop, and a time stop for positions
-that go nowhere. At most four positions at once. If the trade-count guardrail
+Exits are mechanical: dip positions take profit at +3.2% with a wide -11%
+stop (a tight stop sells the washout bottom; the drawdown guardrail is 25%
+and four capped positions cannot reach it on one asset), trend seats use
++4% / -6%, a trailing exit arms after +4.5% and gives back 2.5%, and a
+42-bar time stop closes positions that go nowhere. A sold symbol cools down
+for four bars before it can be bought again. At most four positions at once. If the trade-count guardrail
 is at risk late in the window, small probe buys in the least-weak asset top
 the count up. Everything is deterministic: no clock, no environment, no
 randomness; ties break by symbol name.
@@ -34,19 +39,19 @@ import json
 import sys
 
 # --- strategy constants -------------------------------------------------------
-DIP_24H = -0.05          # 24h return that counts as a washout
-DIP_12H = -0.04          # early-window substitute before 24 bars exist
-DIP_BASE_W = 0.14        # base dip size, fraction of equity
-DIP_SLOPE = 1.2          # extra weight per unit of washout beyond the trigger
-TREND_6H = 0.02          # 6h momentum needed for a trend seat
-TREND_W = 0.16           # trend seat size, fraction of equity
+DIP_24H = -0.05 # 24h return that counts as a washout
+DIP_12H = -0.04 # early-window substitute before 24 bars exist
+DIP_BASE_W = 0.24 # base dip size, fraction of equity
+DIP_SLOPE = 0.9 # extra weight per unit of washout beyond the trigger
+TREND_6H = 0.02 # 6h momentum needed for a trend seat
+TREND_W = 0.20 # trend seat size, fraction of equity
 MAX_W = 0.245            # per-symbol cap, just under the 25% harness limit
 MAX_POSITIONS = 4
-TAKE_PROFIT = 0.035
-TRAIL_ARM = 0.03
-TRAIL_GIVEBACK = 0.02
-STOP_LOSS = -0.06
-TIME_STOP_BARS = 30
+TAKE_PROFIT = 0.032 
+TRAIL_ARM = 0.045 
+TRAIL_GIVEBACK = 0.025 
+STOP_LOSS = -0.11 
+TIME_STOP_BARS = 42 
 PROBE_W = 0.07
 BUY_SLIPPAGE_BPS = 120
 SELL_SLIPPAGE_BPS = 150
@@ -64,6 +69,7 @@ class Bot:
         self.held = {}        # symbol -> {since, peak_pnl, kind}
         self.pending_kind = {}
         self.orders_sent = 0
+        self.cooldown_until = {}
         self.seq = -1
 
     # -- account helpers ------------------------------------------------------
@@ -122,9 +128,9 @@ class Bot:
             info = self.held[symbol]
             age = self.seq - info["since"]
             reason = None
-            if pnl <= STOP_LOSS:
+            if pnl <= (-0.06 if info["kind"] == "trend" else STOP_LOSS):
                 reason = STOP_SLIPPAGE_BPS
-            elif pnl >= TAKE_PROFIT:
+            elif pnl >= (0.04 if info["kind"] == "trend" else TAKE_PROFIT):
                 reason = SELL_SLIPPAGE_BPS
             elif info["peak_pnl"] >= TRAIL_ARM and pnl <= info["peak_pnl"] - TRAIL_GIVEBACK:
                 reason = SELL_SLIPPAGE_BPS
@@ -133,6 +139,7 @@ class Bot:
             elif info["kind"] == "probe" and age >= 12:
                 reason = SELL_SLIPPAGE_BPS
             if reason is not None:
+                self.cooldown_until[symbol] = self.seq + 4
                 orders.append({
                     "side": "sell", "symbol": symbol, "qty": str(int(pos["qty"])),
                     "max_slippage_bps": reason,
@@ -145,7 +152,7 @@ class Bot:
 
         def try_buy(symbol, weight, kind):
             nonlocal spendable, open_after
-            if symbol in positions or open_after >= MAX_POSITIONS:
+            if symbol in positions or open_after >= MAX_POSITIONS or self.seq < self.cooldown_until.get(symbol, -1):
                 return False
             notional = int(min(weight, MAX_W) * equity)
             notional = min(notional, spendable)
@@ -183,6 +190,8 @@ class Bot:
             try_buy(symbol, weight, "dip")
 
         # Trend seats, strongest 6h momentum first, at most two at a time.
+        breadth = sum(1 for s2 in self.symbols
+                      if (self.ret(s2, 24) or self.ret(s2, 12) or 0) > 0)
         trends = []
         for symbol in self.symbols:
             c = self.closes[symbol]
@@ -191,14 +200,14 @@ class Bot:
             r6, r24 = self.ret(symbol, 6), self.ret(symbol, 24)
             if r6 is None or r6 < TREND_6H:
                 continue
-            if r24 is not None and r24 < -0.02:
+            if breadth < 6 or r24 is None or r24 < 0.04:
                 continue
             if c[-1] <= sum(c[-12:]) / 12.0:
                 continue
             trends.append((r6, symbol))
         trend_held = sum(1 for i in self.held.values() if i["kind"] == "trend")
         for _, symbol in sorted(trends, reverse=True):
-            if trend_held >= 2:
+            if trend_held >= 3:
                 break
             if try_buy(symbol, TREND_W, "trend"):
                 trend_held += 1
